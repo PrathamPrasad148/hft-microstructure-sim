@@ -1,0 +1,9 @@
+build/
+.git/
+.env
+data/simulated/
+data/raw/
+__pycache__/
+*.exe
+*.obj
+*.pdb

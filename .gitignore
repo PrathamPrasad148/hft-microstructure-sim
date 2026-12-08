@@ -1,0 +1,9 @@
+build/
+data/raw/*
+data/simulated/*
+.env
+*.exe
+*.obj
+*.pdb
+__pycache__/
+.ipynb_checkpoints/
