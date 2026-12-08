@@ -6,9 +6,11 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from dotenv import load_dotenv
 
@@ -20,6 +22,24 @@ def is_placeholder_url(url: str) -> bool:
     return any(marker in url for marker in PLACEHOLDER_MARKERS)
 
 
+def redact_secrets(text: str) -> str:
+    masked = re.sub(r"postgres(?:ql)?://[^@\s/]+@", "postgresql://***:***@", text, flags=re.IGNORECASE)
+    masked = re.sub(r"(password\s*=\s*)(\S+)", r"\1***", masked, flags=re.IGNORECASE)
+    masked = re.sub(r"npg_[A-Za-z0-9_-]+", "npg_***", masked)
+    return masked
+
+
+def validate_neon_url(url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in ("postgres", "postgresql") or not parsed.hostname:
+        raise ValueError("DATABASE_URL must be a valid postgresql:// URI with a hostname")
+    params = {k.lower(): [v.lower() for v in vals] for k, vals in parse_qs(parsed.query).items()}
+    sslmodes = params.get("sslmode", [])
+    if any(m in ("disable", "allow", "prefer") for m in sslmodes):
+        raise ValueError("Insecure sslmode is forbidden; Neon connections require sslmode=require or stricter")
+    return url
+
+
 def resolve_repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
@@ -29,6 +49,15 @@ def load_csv_rows(path: Path) -> list[dict[str, str]]:
         return []
     with path.open("r", encoding="utf-8", newline="") as f:
         return list(csv.DictReader(f))
+
+
+def _batch_insert(cur: Any, execute_values_fn: Any, sql_values_tpl: str, sql_row_tpl: str, rows: list[tuple[Any, ...]]) -> None:
+    if not rows:
+        return
+    if execute_values_fn is not None:
+        execute_values_fn(cur, sql_values_tpl, rows, page_size=1000)
+    else:
+        cur.executemany(sql_row_tpl, rows)
 
 
 def main() -> int:
@@ -51,6 +80,12 @@ def main() -> int:
             "the placeholder value. Configure a valid Neon connection string to upload."
         )
         return 0
+
+    try:
+        validate_neon_url(database_url)
+    except ValueError as exc:
+        print(f"[upload_to_neon] Invalid DATABASE_URL: {exc}", file=sys.stderr)
+        return 1
 
     data_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else (repo_root / "data" / "simulated")
     summary_path = data_dir / "run_summary.json"
@@ -76,62 +111,63 @@ def main() -> int:
             )
             return 1
 
-    with summary_path.open("r", encoding="utf-8") as f:
-        summary = json.load(f)
+    try:
+        with summary_path.open("r", encoding="utf-8") as f:
+            summary = json.load(f)
+        schema_path = repo_root / "db" / "migrations" / "001_init_schema.sql"
+        schema_sql = schema_path.read_text(encoding="utf-8")
+        trades_rows = load_csv_rows(data_dir / "trades.csv")
+        l2_rows = load_csv_rows(data_dir / "l2_snapshots.csv")
+        metrics_rows = load_csv_rows(data_dir / "strategy_metrics.csv")
+        run_id = summary["run_id"]
+    except (OSError, json.JSONDecodeError, csv.Error, KeyError, ValueError) as exc:
+        print(f"[upload_to_neon] Invalid telemetry input: {redact_secrets(str(exc))}", file=sys.stderr)
+        return 1
 
-    schema_path = repo_root / "db" / "migrations" / "001_init_schema.sql"
-    schema_sql = schema_path.read_text(encoding="utf-8")
-
-    trades_rows = load_csv_rows(data_dir / "trades.csv")
-    l2_rows = load_csv_rows(data_dir / "l2_snapshots.csv")
-    metrics_rows = load_csv_rows(data_dir / "strategy_metrics.csv")
-
-    run_id = summary["run_id"]
-
-    with connect_fn(database_url, connect_timeout=15) as conn:
-        with conn.cursor() as cur:
-            cur.execute(schema_sql)
-            cur.execute(
-                """
-                INSERT INTO simulation_runs (
-                    run_id, seed, duration_ns, total_events, total_trades,
-                    maker_fills, toxic_maker_fills, final_pnl, realized_pnl,
-                    unrealized_pnl, final_inventory, max_inventory,
-                    spread_capture, adverse_selection_cost, net_markout,
-                    fill_rate, throughput_eps, config_json
+    try:
+        with connect_fn(database_url, sslmode="require", connect_timeout=15) as conn:
+            with conn.cursor() as cur:
+                cur.execute(schema_sql)
+                cur.execute(
+                    """
+                    INSERT INTO simulation_runs (
+                        run_id, seed, duration_ns, total_events, total_trades,
+                        maker_fills, toxic_maker_fills, final_pnl, realized_pnl,
+                        unrealized_pnl, final_inventory, max_inventory,
+                        spread_capture, adverse_selection_cost, net_markout,
+                        fill_rate, throughput_eps, config_json
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                    ON CONFLICT (run_id) DO NOTHING
+                    RETURNING run_id
+                    """,
+                    (
+                        run_id,
+                        int(summary["seed"]),
+                        int(summary["duration_ns"]),
+                        int(summary["total_events"]),
+                        int(summary["total_trades"]),
+                        int(summary["maker_fills"]),
+                        int(summary["toxic_maker_fills"]),
+                        float(summary["final_pnl"]),
+                        float(summary["realized_pnl"]),
+                        float(summary["unrealized_pnl"]),
+                        int(summary["final_inventory"]),
+                        int(summary["max_inventory"]),
+                        float(summary["spread_capture"]),
+                        float(summary["adverse_selection_cost"]),
+                        float(summary["net_markout"]),
+                        float(summary["fill_rate"]),
+                        float(summary["throughput_eps"]),
+                        json.dumps(summary.get("config_json", {})),
+                    ),
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
-                ON CONFLICT (run_id) DO NOTHING
-                RETURNING run_id
-                """,
-                (
-                    run_id,
-                    int(summary["seed"]),
-                    int(summary["duration_ns"]),
-                    int(summary["total_events"]),
-                    int(summary["total_trades"]),
-                    int(summary["maker_fills"]),
-                    int(summary["toxic_maker_fills"]),
-                    float(summary["final_pnl"]),
-                    float(summary["realized_pnl"]),
-                    float(summary["unrealized_pnl"]),
-                    int(summary["final_inventory"]),
-                    int(summary["max_inventory"]),
-                    float(summary["spread_capture"]),
-                    float(summary["adverse_selection_cost"]),
-                    float(summary["net_markout"]),
-                    float(summary["fill_rate"]),
-                    float(summary["throughput_eps"]),
-                    json.dumps(summary.get("config_json", {})),
-                ),
-            )
-            inserted = cur.fetchone()
-            if inserted is None:
-                conn.commit()
-                print(f"[upload_to_neon] Run {run_id} already exists in simulation_runs; skipping duplicate child inserts.")
-                return 0
+                inserted = cur.fetchone()
+                if inserted is None:
+                    conn.commit()
+                    print(f"[upload_to_neon] Run {run_id} already exists in simulation_runs; skipping duplicate child inserts.")
+                    return 0
 
-            if trades_rows:
                 trade_tuples = [
                     (
                         run_id,
@@ -146,32 +182,26 @@ def main() -> int:
                     )
                     for r in trades_rows
                 ]
-                if execute_values_fn is not None:
-                    execute_values_fn(
-                        cur,
-                        """
-                        INSERT INTO trades (
-                            run_id, trade_id, timestamp_ns, price, price_ticks,
-                            quantity, aggressor_side, is_maker_fill, is_toxic
-                        )
-                        VALUES %s
-                        """,
-                        trade_tuples,
-                        page_size=1000,
+                _batch_insert(
+                    cur,
+                    execute_values_fn,
+                    """
+                    INSERT INTO trades (
+                        run_id, trade_id, timestamp_ns, price, price_ticks,
+                        quantity, aggressor_side, is_maker_fill, is_toxic
                     )
-                else:
-                    cur.executemany(
-                        """
-                        INSERT INTO trades (
-                            run_id, trade_id, timestamp_ns, price, price_ticks,
-                            quantity, aggressor_side, is_maker_fill, is_toxic
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        """,
-                        trade_tuples,
+                    VALUES %s
+                    """,
+                    """
+                    INSERT INTO trades (
+                        run_id, trade_id, timestamp_ns, price, price_ticks,
+                        quantity, aggressor_side, is_maker_fill, is_toxic
                     )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    trade_tuples,
+                )
 
-            if l2_rows:
                 l2_tuples = [
                     (
                         run_id,
@@ -189,34 +219,28 @@ def main() -> int:
                     )
                     for r in l2_rows
                 ]
-                if execute_values_fn is not None:
-                    execute_values_fn(
-                        cur,
-                        """
-                        INSERT INTO l2_snapshots (
-                            run_id, timestamp_ns, best_bid, best_ask, mid_price,
-                            spread_ticks, microprice, bid_depth_l1, ask_depth_l1,
-                            bid_depth_l5, ask_depth_l5, imbalance
-                        )
-                        VALUES %s
-                        """,
-                        l2_tuples,
-                        page_size=1000,
+                _batch_insert(
+                    cur,
+                    execute_values_fn,
+                    """
+                    INSERT INTO l2_snapshots (
+                        run_id, timestamp_ns, best_bid, best_ask, mid_price,
+                        spread_ticks, microprice, bid_depth_l1, ask_depth_l1,
+                        bid_depth_l5, ask_depth_l5, imbalance
                     )
-                else:
-                    cur.executemany(
-                        """
-                        INSERT INTO l2_snapshots (
-                            run_id, timestamp_ns, best_bid, best_ask, mid_price,
-                            spread_ticks, microprice, bid_depth_l1, ask_depth_l1,
-                            bid_depth_l5, ask_depth_l5, imbalance
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        """,
-                        l2_tuples,
+                    VALUES %s
+                    """,
+                    """
+                    INSERT INTO l2_snapshots (
+                        run_id, timestamp_ns, best_bid, best_ask, mid_price,
+                        spread_ticks, microprice, bid_depth_l1, ask_depth_l1,
+                        bid_depth_l5, ask_depth_l5, imbalance
                     )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    l2_tuples,
+                )
 
-            if metrics_rows:
                 metric_tuples = [
                     (
                         run_id,
@@ -236,36 +260,37 @@ def main() -> int:
                     )
                     for r in metrics_rows
                 ]
-                if execute_values_fn is not None:
-                    execute_values_fn(
-                        cur,
-                        """
-                        INSERT INTO strategy_metrics (
-                            run_id, timestamp_ns, inventory, cash, realized_pnl,
-                            unrealized_pnl, total_pnl, reservation_price,
-                            quoted_bid, quoted_ask, spread_capture,
-                            adverse_selection_cost, net_markout, fill_rate
-                        )
-                        VALUES %s
-                        """,
-                        metric_tuples,
-                        page_size=1000,
+                _batch_insert(
+                    cur,
+                    execute_values_fn,
+                    """
+                    INSERT INTO strategy_metrics (
+                        run_id, timestamp_ns, inventory, cash, realized_pnl,
+                        unrealized_pnl, total_pnl, reservation_price,
+                        quoted_bid, quoted_ask, spread_capture,
+                        adverse_selection_cost, net_markout, fill_rate
                     )
-                else:
-                    cur.executemany(
-                        """
-                        INSERT INTO strategy_metrics (
-                            run_id, timestamp_ns, inventory, cash, realized_pnl,
-                            unrealized_pnl, total_pnl, reservation_price,
-                            quoted_bid, quoted_ask, spread_capture,
-                            adverse_selection_cost, net_markout, fill_rate
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        """,
-                        metric_tuples,
+                    VALUES %s
+                    """,
+                    """
+                    INSERT INTO strategy_metrics (
+                        run_id, timestamp_ns, inventory, cash, realized_pnl,
+                        unrealized_pnl, total_pnl, reservation_price,
+                        quoted_bid, quoted_ask, spread_capture,
+                        adverse_selection_cost, net_markout, fill_rate
                     )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    metric_tuples,
+                )
 
-        conn.commit()
+            conn.commit()
+    except Exception as exc:
+        print(
+            f"[upload_to_neon] Database error ({type(exc).__name__}): {redact_secrets(str(exc))}",
+            file=sys.stderr,
+        )
+        return 1
 
     print(
         f"[upload_to_neon] Uploaded run {run_id}: "

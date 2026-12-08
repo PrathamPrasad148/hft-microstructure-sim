@@ -16,7 +16,7 @@ add_library(hft_sim_warnings INTERFACE)
 if(MSVC)
     target_compile_options(hft_sim_warnings INTERFACE /W4 /WX)
 else()
-    target_compile_options(hft_sim_warnings INTERFACE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+    target_compile_options(hft_sim_warnings INTERFACE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wformat=2)
 endif()
 
 set(HFT_CORE_SOURCES

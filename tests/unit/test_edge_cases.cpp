@@ -157,9 +157,23 @@ void test_malformed_configs_throw_cleanly() {
 
     expect_throw([&]() { write_and_load("bad_tick.yaml", "simulation:\n  tick_size: 0.0\n"); }, "zero tick_size");
     expect_throw([&]() { write_and_load("neg_dur.yaml", "simulation:\n  duration_seconds: -1.0\n"); }, "negative duration");
+    expect_throw([&]() { write_and_load("overflow_dur.yaml", "simulation:\n  duration_seconds: 1e15\n"); }, "overflowing duration");
+    expect_throw([&]() { write_and_load("nan_dur.yaml", "simulation:\n  duration_seconds: NaN\n"); }, "NaN duration");
+    expect_throw([&]() { write_and_load("inf_tick.yaml", "simulation:\n  tick_size: inf\n"); }, "Inf tick_size");
+    expect_throw([&]() { write_and_load("i32_overflow.yaml", "order_book:\n  initial_levels: 4294967297\n"); }, "32-bit int overflow");
+    expect_throw([&]() { write_and_load("neg_qty.yaml", "order_book:\n  initial_qty_per_level: -10\n"); }, "negative qty");
+    expect_throw([&]() { write_and_load("empty_out.yaml", "telemetry:\n  output_dir: \"\"\n"); }, "empty output_dir");
     expect_throw([&]() { write_and_load("bad_seed.yaml", "simulation:\n  seed: 42abc\n"); }, "trailing chars in seed");
     expect_throw([&]() { write_and_load("bad_mu.yaml", "hawkes:\n  mu: [10.0, 20.0]\n"); }, "wrong mu length");
     expect_throw([&]() { write_and_load("no_colon.yaml", "simulation:\n  invalid_line_without_colon\n"); }, "missing colon");
+
+    {
+        std::string huge_yaml = "simulation:\n";
+        for (int k = 0; k < 10'050; ++k) {
+            huge_yaml += "  seed: 42\n";
+        }
+        expect_throw([&]() { write_and_load("huge.yaml", huge_yaml); }, "oversized YAML (>10000 lines)");
+    }
 
     fs::remove_all(tmp_dir);
 }

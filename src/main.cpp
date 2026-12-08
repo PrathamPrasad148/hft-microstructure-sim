@@ -57,8 +57,14 @@ int main(int argc, char** argv) {
                 return 0;
             } else if (arg == "--config" && i + 1 < argc) {
                 config_path = argv[++i];
+                if (config_path.empty()) {
+                    throw std::invalid_argument("--config path cannot be empty");
+                }
             } else if (arg == "--output" && i + 1 < argc) {
                 output_override = argv[++i];
+                if (output_override.empty()) {
+                    throw std::invalid_argument("--output directory cannot be empty");
+                }
             } else if (arg == "--seed" && i + 1 < argc) {
                 seed_override = parse_cli_u64(argv[++i]);
                 has_seed_override = true;

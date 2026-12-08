@@ -6,9 +6,11 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from dotenv import load_dotenv
 
@@ -35,6 +37,24 @@ def is_placeholder_url(url: str) -> bool:
     return any(marker in url for marker in PLACEHOLDER_MARKERS)
 
 
+def redact_secrets(text: str) -> str:
+    masked = re.sub(r"postgres(?:ql)?://[^@\s/]+@", "postgresql://***:***@", text, flags=re.IGNORECASE)
+    masked = re.sub(r"(password\s*=\s*)(\S+)", r"\1***", masked, flags=re.IGNORECASE)
+    masked = re.sub(r"npg_[A-Za-z0-9_-]+", "npg_***", masked)
+    return masked
+
+
+def validate_neon_url(url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in ("postgres", "postgresql") or not parsed.hostname:
+        raise ValueError("Invalid DATABASE_URL format")
+    params = {k.lower(): [v.lower() for v in vals] for k, vals in parse_qs(parsed.query).items()}
+    sslmodes = params.get("sslmode", [])
+    if any(m in ("disable", "allow", "prefer") for m in sslmodes):
+        raise ValueError("Insecure sslmode forbidden; require sslmode=require")
+    return url
+
+
 def _get_pg_connect():
     try:
         import psycopg2  # type: ignore
@@ -48,20 +68,25 @@ def _read_csv_typed(path: Path, int_cols: set[str], float_cols: set[str], bool_c
     if not path.exists():
         return []
     rows: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8", newline="") as f:
-        for raw in csv.DictReader(f):
-            row: dict[str, Any] = {}
-            for k, v in raw.items():
-                val = "" if v is None else v.strip()
-                if k in int_cols:
-                    row[k] = int(val) if val else 0
-                elif k in float_cols:
-                    row[k] = float(val) if val else 0.0
-                elif k in bool_cols:
-                    row[k] = val.lower() == "true"
-                else:
-                    row[k] = val
-            rows.append(row)
+    try:
+        with path.open("r", encoding="utf-8", newline="") as f:
+            for raw in csv.DictReader(f):
+                row: dict[str, Any] = {}
+                for k, v in raw.items():
+                    if k is None:
+                        continue
+                    val = "" if v is None else v.strip()
+                    if k in int_cols:
+                        row[k] = int(val) if val else 0
+                    elif k in float_cols:
+                        row[k] = float(val) if val else 0.0
+                    elif k in bool_cols:
+                        row[k] = val.lower() == "true"
+                    else:
+                        row[k] = val
+                rows.append(row)
+    except (OSError, csv.Error, ValueError):
+        return []
     return rows
 
 
@@ -69,19 +94,26 @@ def load_local_runs(repo_root: Path) -> list[dict[str, Any]]:
     summary_path = repo_root / "data" / "simulated" / "run_summary.json"
     if not summary_path.exists():
         return []
-    with summary_path.open("r", encoding="utf-8") as f:
-        summary = json.load(f)
-    return [summary]
+    try:
+        with summary_path.open("r", encoding="utf-8") as f:
+            summary = json.load(f)
+        return [summary] if isinstance(summary, dict) else []
+    except (OSError, json.JSONDecodeError):
+        return []
 
 
 def load_local_telemetry(repo_root: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     sim_dir = repo_root / "data" / "simulated"
     summary_path = sim_dir / "run_summary.json"
+    summary: dict[str, Any] = {}
     if summary_path.exists():
-        with summary_path.open("r", encoding="utf-8") as f:
-            summary = json.load(f)
-    else:
-        summary = {}
+        try:
+            with summary_path.open("r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    summary = loaded
+        except (OSError, json.JSONDecodeError):
+            summary = {}
 
     metrics = _read_csv_typed(
         sim_dir / "strategy_metrics.csv",
@@ -119,8 +151,9 @@ def list_available_runs(repo_root: Path) -> tuple[str, list[dict[str, Any]], str
         return "local", load_local_runs(repo_root), "Local CSV fallback (DATABASE_URL not configured)"
 
     try:
+        validate_neon_url(database_url)
         connect_fn = _get_pg_connect()
-        with connect_fn(database_url) as conn:
+        with connect_fn(database_url, sslmode="require", connect_timeout=10) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -139,15 +172,17 @@ def list_available_runs(repo_root: Path) -> tuple[str, list[dict[str, Any]], str
             return "neon", runs, "Connected to Neon Postgres"
         return "local", load_local_runs(repo_root), "Neon simulation_runs empty; showing local CSVs"
     except Exception as exc:
-        return "local", load_local_runs(repo_root), f"Local CSV fallback (Neon unavailable: {exc})"
+        safe_err = redact_secrets(type(exc).__name__)
+        return "local", load_local_runs(repo_root), f"Local CSV fallback (Neon unavailable: {safe_err})"
 
 
 def load_neon_telemetry(
     database_url: str, run_summary: dict[str, Any]
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    validate_neon_url(database_url)
     connect_fn = _get_pg_connect()
     run_id = run_summary["run_id"]
-    with connect_fn(database_url) as conn:
+    with connect_fn(database_url, sslmode="require", connect_timeout=10) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """

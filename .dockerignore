@@ -1,6 +1,8 @@
 build/
 .git/
 .env
+.env.*
+!.env.example
 data/simulated/
 data/raw/
 __pycache__/

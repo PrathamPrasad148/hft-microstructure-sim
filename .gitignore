@@ -2,6 +2,8 @@ build/
 data/raw/*
 data/simulated/*
 .env
+.env.*
+!.env.example
 *.exe
 *.obj
 *.pdb

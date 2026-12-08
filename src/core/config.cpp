@@ -3,6 +3,7 @@
 #include <cctype>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -101,6 +102,10 @@ uint64_t parse_u64(const std::string& s, const std::string& key) {
 
 int parse_i32(const std::string& s, const std::string& key) {
     const int64_t v = parse_i64(s, key);
+    if (v < static_cast<int64_t>(std::numeric_limits<int>::min()) ||
+        v > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+        throw std::out_of_range("32-bit integer overflow for " + key + ": " + s);
+    }
     return static_cast<int>(v);
 }
 
@@ -203,7 +208,14 @@ SimulationConfig SimulationConfig::load_from_yaml(const std::string& path) {
     };
 
     std::string line;
+    size_t line_count = 0;
+    constexpr size_t kMaxConfigLines = 10'000;
+    constexpr size_t kMaxLineLength = 8'192;
     while (std::getline(ifs, line)) {
+        ++line_count;
+        if (line_count > kMaxConfigLines || line.size() > kMaxLineLength) {
+            throw std::runtime_error("Config file exceeds safety limits (lines/line length)");
+        }
         const std::string cleaned = strip_comment(line);
         const std::string trimmed = trim(cleaned);
         if (trimmed.empty()) {
@@ -332,20 +344,30 @@ SimulationConfig SimulationConfig::load_from_yaml(const std::string& path) {
 }
 
 void SimulationConfig::validate() const {
-    if (!std::isfinite(simulation.duration_seconds) || simulation.duration_seconds < 0.0) {
-        throw std::invalid_argument("simulation.duration_seconds must be >= 0");
+    if (!std::isfinite(simulation.duration_seconds) || simulation.duration_seconds < 0.0 ||
+        simulation.duration_seconds > 86'400.0) {
+        throw std::invalid_argument("simulation.duration_seconds must be in [0, 86400]");
     }
     if (!std::isfinite(simulation.tick_size) || simulation.tick_size <= 0.0) {
         throw std::invalid_argument("simulation.tick_size must be > 0");
     }
-    if (!std::isfinite(simulation.initial_mid_price) || simulation.initial_mid_price <= 0.0) {
-        throw std::invalid_argument("simulation.initial_mid_price must be > 0");
+    if (!std::isfinite(simulation.initial_mid_price) || simulation.initial_mid_price <= 0.0 ||
+        (simulation.initial_mid_price / simulation.tick_size) > 1e12) {
+        throw std::invalid_argument("simulation.initial_mid_price out of valid tick bounds");
     }
-    if (simulation.lot_size <= 0) {
-        throw std::invalid_argument("simulation.lot_size must be > 0");
+    if (simulation.lot_size <= 0 || simulation.lot_size > 1'000'000'000LL) {
+        throw std::invalid_argument("simulation.lot_size must be in [1, 1e9]");
     }
-    if (order_book.initial_levels < 0 || order_book.initial_qty_per_level < 0 || order_book.l2_depth_levels < 0) {
-        throw std::invalid_argument("order_book levels and quantities must be >= 0");
+    if (order_book.initial_levels < 0 || order_book.initial_levels > 10'000 ||
+        order_book.initial_qty_per_level < 0 || order_book.initial_qty_per_level > 1'000'000'000LL ||
+        order_book.l2_depth_levels < 0 || order_book.l2_depth_levels > 1'000) {
+        throw std::invalid_argument("order_book levels and quantities out of safe bounds");
+    }
+    if (order_book.snapshot_interval_ms < 1 || order_book.snapshot_interval_ms > 86'400'000LL ||
+        strategy.tick_interval_ms < 1 || strategy.tick_interval_ms > 86'400'000LL ||
+        telemetry.metrics_interval_ms < 1 || telemetry.metrics_interval_ms > 86'400'000LL ||
+        strategy.adverse_selection_horizon_ms < 0 || strategy.adverse_selection_horizon_ms > 86'400'000LL) {
+        throw std::invalid_argument("interval parameters out of valid ms bounds");
     }
     for (size_t i = 0; i < 4; ++i) {
         if (!std::isfinite(hawkes.mu[i]) || hawkes.mu[i] < 0.0) {
@@ -360,6 +382,20 @@ void SimulationConfig::validate() const {
             }
         }
     }
+    if (!std::isfinite(hawkes.cancel_rate_per_order) || hawkes.cancel_rate_per_order < 0.0 ||
+        !std::isfinite(hawkes.modify_rate_per_order) || hawkes.modify_rate_per_order < 0.0 ||
+        !std::isfinite(hawkes.order_size_mean) || hawkes.order_size_mean <= 0.0 ||
+        !std::isfinite(hawkes.order_size_std) || hawkes.order_size_std < 0.0) {
+        throw std::invalid_argument("Invalid hawkes order rate/size parameter");
+    }
+    if (!std::isfinite(toxic_flow.toxic_buy_prob) || toxic_flow.toxic_buy_prob < 0.0 ||
+        toxic_flow.toxic_buy_prob > 1.0 ||
+        !std::isfinite(toxic_flow.toxic_intensity_multiplier) || toxic_flow.toxic_intensity_multiplier < 0.0 ||
+        (toxic_flow.enabled &&
+         (!std::isfinite(toxic_flow.mean_normal_duration_ms) || toxic_flow.mean_normal_duration_ms <= 0.0 ||
+          !std::isfinite(toxic_flow.mean_toxic_duration_ms) || toxic_flow.mean_toxic_duration_ms <= 0.0))) {
+        throw std::invalid_argument("Invalid toxic_flow parameters");
+    }
     if (strategy.max_inventory < 0 || strategy.quote_size < 0) {
         throw std::invalid_argument("strategy.max_inventory and quote_size must be >= 0");
     }
@@ -367,8 +403,13 @@ void SimulationConfig::validate() const {
         throw std::invalid_argument("Invalid strategy min/max spread ticks");
     }
     if (!std::isfinite(strategy.gamma) || strategy.gamma < 0.0 ||
-        !std::isfinite(strategy.kappa) || strategy.kappa <= 0.0) {
-        throw std::invalid_argument("strategy.gamma must be >= 0 and strategy.kappa must be > 0");
+        !std::isfinite(strategy.kappa) || strategy.kappa <= 0.0 ||
+        !std::isfinite(strategy.horizon_seconds) || strategy.horizon_seconds < 0.0 ||
+        !std::isfinite(strategy.vol_ewma_alpha) || strategy.vol_ewma_alpha <= 0.0 || strategy.vol_ewma_alpha > 1.0) {
+        throw std::invalid_argument("Invalid strategy pricing/volatility parameters");
+    }
+    if (telemetry.output_dir.empty() || telemetry.output_dir.find('\0') != std::string::npos) {
+        throw std::invalid_argument("telemetry.output_dir must be a non-empty valid path");
     }
 }
 
