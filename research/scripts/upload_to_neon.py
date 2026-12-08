@@ -58,13 +58,16 @@ def main() -> int:
         print(f"[upload_to_neon] Error: {summary_path} not found. Run the simulator first.", file=sys.stderr)
         return 1
 
+    execute_values_fn: Any = None
     try:
         import psycopg  # type: ignore
         connect_fn: Any = psycopg.connect
     except ImportError:
         try:
             import psycopg2  # type: ignore
+            from psycopg2.extras import execute_values  # type: ignore
             connect_fn = psycopg2.connect
+            execute_values_fn = execute_values
         except ImportError:
             print(
                 "[upload_to_neon] Neither 'psycopg' nor 'psycopg2' is installed. "
@@ -85,7 +88,7 @@ def main() -> int:
 
     run_id = summary["run_id"]
 
-    with connect_fn(database_url) as conn:
+    with connect_fn(database_url, connect_timeout=15) as conn:
         with conn.cursor() as cur:
             cur.execute(schema_sql)
             cur.execute(
@@ -129,90 +132,138 @@ def main() -> int:
                 return 0
 
             if trades_rows:
-                cur.executemany(
-                    """
-                    INSERT INTO trades (
-                        run_id, trade_id, timestamp_ns, price, price_ticks,
-                        quantity, aggressor_side, is_maker_fill, is_toxic
+                trade_tuples = [
+                    (
+                        run_id,
+                        int(r["trade_id"]),
+                        int(r["timestamp_ns"]),
+                        float(r["price"]),
+                        int(r["price_ticks"]),
+                        int(r["quantity"]),
+                        r["aggressor_side"],
+                        r["is_maker_fill"].lower() == "true",
+                        r["is_toxic"].lower() == "true",
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    [
-                        (
-                            run_id,
-                            int(r["trade_id"]),
-                            int(r["timestamp_ns"]),
-                            float(r["price"]),
-                            int(r["price_ticks"]),
-                            int(r["quantity"]),
-                            r["aggressor_side"],
-                            r["is_maker_fill"].lower() == "true",
-                            r["is_toxic"].lower() == "true",
+                    for r in trades_rows
+                ]
+                if execute_values_fn is not None:
+                    execute_values_fn(
+                        cur,
+                        """
+                        INSERT INTO trades (
+                            run_id, trade_id, timestamp_ns, price, price_ticks,
+                            quantity, aggressor_side, is_maker_fill, is_toxic
                         )
-                        for r in trades_rows
-                    ],
-                )
+                        VALUES %s
+                        """,
+                        trade_tuples,
+                        page_size=1000,
+                    )
+                else:
+                    cur.executemany(
+                        """
+                        INSERT INTO trades (
+                            run_id, trade_id, timestamp_ns, price, price_ticks,
+                            quantity, aggressor_side, is_maker_fill, is_toxic
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        trade_tuples,
+                    )
 
             if l2_rows:
-                cur.executemany(
-                    """
-                    INSERT INTO l2_snapshots (
-                        run_id, timestamp_ns, best_bid, best_ask, mid_price,
-                        spread_ticks, microprice, bid_depth_l1, ask_depth_l1,
-                        bid_depth_l5, ask_depth_l5, imbalance
+                l2_tuples = [
+                    (
+                        run_id,
+                        int(r["timestamp_ns"]),
+                        float(r["best_bid"]),
+                        float(r["best_ask"]),
+                        float(r["mid_price"]),
+                        float(r["spread_ticks"]),
+                        float(r["microprice"]),
+                        int(r["bid_depth_l1"]),
+                        int(r["ask_depth_l1"]),
+                        int(r["bid_depth_l5"]),
+                        int(r["ask_depth_l5"]),
+                        float(r["imbalance"]),
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    [
-                        (
-                            run_id,
-                            int(r["timestamp_ns"]),
-                            float(r["best_bid"]),
-                            float(r["best_ask"]),
-                            float(r["mid_price"]),
-                            float(r["spread_ticks"]),
-                            float(r["microprice"]),
-                            int(r["bid_depth_l1"]),
-                            int(r["ask_depth_l1"]),
-                            int(r["bid_depth_l5"]),
-                            int(r["ask_depth_l5"]),
-                            float(r["imbalance"]),
+                    for r in l2_rows
+                ]
+                if execute_values_fn is not None:
+                    execute_values_fn(
+                        cur,
+                        """
+                        INSERT INTO l2_snapshots (
+                            run_id, timestamp_ns, best_bid, best_ask, mid_price,
+                            spread_ticks, microprice, bid_depth_l1, ask_depth_l1,
+                            bid_depth_l5, ask_depth_l5, imbalance
                         )
-                        for r in l2_rows
-                    ],
-                )
+                        VALUES %s
+                        """,
+                        l2_tuples,
+                        page_size=1000,
+                    )
+                else:
+                    cur.executemany(
+                        """
+                        INSERT INTO l2_snapshots (
+                            run_id, timestamp_ns, best_bid, best_ask, mid_price,
+                            spread_ticks, microprice, bid_depth_l1, ask_depth_l1,
+                            bid_depth_l5, ask_depth_l5, imbalance
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        l2_tuples,
+                    )
 
             if metrics_rows:
-                cur.executemany(
-                    """
-                    INSERT INTO strategy_metrics (
-                        run_id, timestamp_ns, inventory, cash, realized_pnl,
-                        unrealized_pnl, total_pnl, reservation_price,
-                        quoted_bid, quoted_ask, spread_capture,
-                        adverse_selection_cost, net_markout, fill_rate
+                metric_tuples = [
+                    (
+                        run_id,
+                        int(r["timestamp_ns"]),
+                        int(r["inventory"]),
+                        float(r["cash"]),
+                        float(r["realized_pnl"]),
+                        float(r["unrealized_pnl"]),
+                        float(r["total_pnl"]),
+                        float(r["reservation_price"]),
+                        float(r["quoted_bid"]),
+                        float(r["quoted_ask"]),
+                        float(r["spread_capture"]),
+                        float(r["adverse_selection_cost"]),
+                        float(r["net_markout"]),
+                        float(r["fill_rate"]),
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    [
-                        (
-                            run_id,
-                            int(r["timestamp_ns"]),
-                            int(r["inventory"]),
-                            float(r["cash"]),
-                            float(r["realized_pnl"]),
-                            float(r["unrealized_pnl"]),
-                            float(r["total_pnl"]),
-                            float(r["reservation_price"]),
-                            float(r["quoted_bid"]),
-                            float(r["quoted_ask"]),
-                            float(r["spread_capture"]),
-                            float(r["adverse_selection_cost"]),
-                            float(r["net_markout"]),
-                            float(r["fill_rate"]),
+                    for r in metrics_rows
+                ]
+                if execute_values_fn is not None:
+                    execute_values_fn(
+                        cur,
+                        """
+                        INSERT INTO strategy_metrics (
+                            run_id, timestamp_ns, inventory, cash, realized_pnl,
+                            unrealized_pnl, total_pnl, reservation_price,
+                            quoted_bid, quoted_ask, spread_capture,
+                            adverse_selection_cost, net_markout, fill_rate
                         )
-                        for r in metrics_rows
-                    ],
-                )
+                        VALUES %s
+                        """,
+                        metric_tuples,
+                        page_size=1000,
+                    )
+                else:
+                    cur.executemany(
+                        """
+                        INSERT INTO strategy_metrics (
+                            run_id, timestamp_ns, inventory, cash, realized_pnl,
+                            unrealized_pnl, total_pnl, reservation_price,
+                            quoted_bid, quoted_ask, spread_capture,
+                            adverse_selection_cost, net_markout, fill_rate
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        metric_tuples,
+                    )
 
         conn.commit()
 
