@@ -9,3 +9,6 @@ data/simulated/*
 *.pdb
 __pycache__/
 .ipynb_checkpoints/
+
+.agents/
+.claude/

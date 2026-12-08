@@ -165,6 +165,12 @@ void test_malformed_configs_throw_cleanly() {
     expect_throw([&]() { write_and_load("empty_out.yaml", "telemetry:\n  output_dir: \"\"\n"); }, "empty output_dir");
     expect_throw([&]() { write_and_load("bad_seed.yaml", "simulation:\n  seed: 42abc\n"); }, "trailing chars in seed");
     expect_throw([&]() { write_and_load("bad_mu.yaml", "hawkes:\n  mu: [10.0, 20.0]\n"); }, "wrong mu length");
+    expect_throw([&]() { write_and_load("huge_mu.yaml", "hawkes:\n  mu: [1000000.0, 10.0, 10.0, 10.0]\n"); }, "excessive mu intensity");
+    expect_throw([&]() {
+        write_and_load("supercrit.yaml",
+                       "hawkes:\n  alpha: [[200,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]\n  beta: [[100,100,100,100],[100,100,100,100],[100,100,100,100],[100,100,100,100]]\n");
+    }, "supercritical Hawkes spectral radius >= 1");
+    expect_throw([&]() { write_and_load("huge_mult.yaml", "toxic_flow:\n  toxic_intensity_multiplier: 10000.0\n"); }, "excessive toxic multiplier");
     expect_throw([&]() { write_and_load("no_colon.yaml", "simulation:\n  invalid_line_without_colon\n"); }, "missing colon");
 
     {

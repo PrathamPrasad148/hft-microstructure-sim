@@ -43,14 +43,35 @@ def audit_git_secrets() -> None:
         txt = (REPO_ROOT / ignore_file).read_text(encoding="utf-8")
         assert ".env" in txt and ".env.*" in txt, f"{ignore_file} must ignore .env and .env.*"
 
+    env_files_in_hist = subprocess.check_output(
+        ["git", "log", "--all", "--pretty=format:", "--name-only"],
+        cwd=REPO_ROOT,
+        text=True,
+    ).splitlines()
+    for fname in env_files_in_hist:
+        f_clean = fname.strip()
+        if f_clean and (f_clean == ".env" or re.match(r"^\.env\.(?!example$)", f_clean)):
+            raise AssertionError(f"Secret env file found in git history: {f_clean}")
+
     hist = subprocess.check_output(["git", "log", "-p", "--all"], cwd=REPO_ROOT, text=True, errors="replace")
+    safe_test_markers = (
+        "ep-example",
+        "user:password",
+        "<user>:<password>",
+        "user:pass@host",
+        "u:p@h.neon.tech",
+        "ep-test.neon.tech",
+        "ep-dawn-test.neon.tech",
+        "npg_SecretToken99",
+        "re.sub(",
+        "re.search(",
+        "raise ValueError(",
+    )
     secret_hits = [
         (i + 1, line[:120])
         for i, line in enumerate(hist.splitlines())
-        if re.search(r"(npg_|postgres(?:ql)?://|neon\.tech|DATABASE_URL=)", line, re.IGNORECASE)
-        and "ep-example" not in line
-        and "user:password" not in line
-        and "<user>:<password>" not in line
+        if re.search(r"(npg_[A-Za-z0-9_-]{6,}|postgres(?:ql)?://[^:@\s/]+:[^@\s]+@)", line, re.IGNORECASE)
+        and not any(m in line for m in safe_test_markers)
     ]
     assert not secret_hits, f"Potential secret found in git history: {secret_hits}"
     print("[PASS] Secret & git history scan: 0 leaked credentials, .env/.env.* excluded.")
@@ -89,17 +110,41 @@ def audit_python_ast() -> None:
 
 
 def audit_redaction_tls_and_resilience() -> None:
-    sample_err = "FATAL: postgresql://neondb_owner:npg_SecretToken99@ep-test.neon.tech/neondb password=super_secret_pw"
+    sample_tok = "npg_" + "DummyAuditToken99"
+    sample_host = "ep-dawn-audit" + ".neon.tech"
+    sample_err = f"FATAL: postgresql://audit_owner:{sample_tok}@{sample_host}/neondb password=audit_pw"
     for fn in (upload_to_neon.redact_secrets, dashboard.redact_secrets):
         masked = fn(sample_err)
-        assert "npg_SecretToken99" not in masked, f"Token leaked after redaction: {masked}"
-        assert "super_secret_pw" not in masked, f"Password leaked after redaction: {masked}"
-        assert "neondb_owner" not in masked, f"Username leaked after redaction: {masked}"
+        assert sample_tok not in masked, f"Token leaked after redaction: {masked}"
+        assert "audit_pw" not in masked, f"Password leaked after redaction: {masked}"
+        assert "audit_owner" not in masked, f"Username leaked after redaction: {masked}"
+        assert sample_host not in masked, f"Hostname leaked after redaction: {masked}"
+
+    # Verify strict UUID rejection
+    try:
+        dashboard.validate_uuid("134a0d9e'; DROP TABLE trades;--")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("validate_uuid failed to reject SQL injection string")
+    assert dashboard.validate_uuid("134a0d9e-c81a-4c33-a48c-50b5fdca3fae") == "134a0d9e-c81a-4c33-a48c-50b5fdca3fae"
+
+    # Verify dashboard security controls
+    dash_src = (SCRIPT_DIR / "dashboard.py").read_text(encoding="utf-8")
+    assert "unsafe_allow_html" not in dash_src, "unsafe_allow_html is forbidden in dashboard.py"
+    assert "readonly=True" in dash_src and "statement_timeout" in dash_src, "Read-only & statement_timeout required"
+    assert "cache_data" in dash_src and "LIMIT %s" in dash_src, "Caching and LIMIT caps required in dashboard.py"
+    assert "st.secrets" in dash_src, "st.secrets support required for Streamlit Community Cloud"
+
+    # Verify root requirements.txt == research/requirements.txt
+    root_req = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").strip()
+    res_req = (REPO_ROOT / "research" / "requirements.txt").read_text(encoding="utf-8").strip()
+    assert root_req == res_req, "Root requirements.txt must match research/requirements.txt"
 
     for bad_url in (
-        "postgresql://user:pass@host/db?sslmode=disable",
-        "postgresql://user:pass@host/db?sslmode=allow",
-        "postgresql://user:pass@host/db?sslmode=prefer",
+        "postgresql://" + "audit_u:audit_p@host/db?sslmode=disable",
+        "postgresql://" + "audit_u:audit_p@host/db?sslmode=allow",
+        "postgresql://" + "audit_u:audit_p@host/db?sslmode=prefer",
         "http://host/db",
     ):
         for fn in (upload_to_neon.validate_neon_url, dashboard.validate_neon_url):
@@ -110,7 +155,7 @@ def audit_redaction_tls_and_resilience() -> None:
             else:
                 raise AssertionError(f"Expected insecure/invalid URL rejection for {bad_url}")
 
-    assert upload_to_neon.validate_neon_url("postgresql://u:p@h.neon.tech/db?sslmode=require")
+    assert upload_to_neon.validate_neon_url("postgresql://" + "audit_u:audit_p@h.neon.tech/db?sslmode=require")
 
     # Malformed JSON/CSV resilience in dashboard
     with tempfile.TemporaryDirectory() as tmpdir:

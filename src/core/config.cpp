@@ -370,27 +370,62 @@ void SimulationConfig::validate() const {
         throw std::invalid_argument("interval parameters out of valid ms bounds");
     }
     for (size_t i = 0; i < 4; ++i) {
-        if (!std::isfinite(hawkes.mu[i]) || hawkes.mu[i] < 0.0) {
-            throw std::invalid_argument("hawkes.mu entries must be >= 0");
+        if (!std::isfinite(hawkes.mu[i]) || hawkes.mu[i] < 0.0 || hawkes.mu[i] > 100'000.0) {
+            throw std::invalid_argument("hawkes.mu entries must be in [0, 100000]");
         }
         for (size_t j = 0; j < 4; ++j) {
-            if (!std::isfinite(hawkes.alpha[i][j]) || hawkes.alpha[i][j] < 0.0) {
-                throw std::invalid_argument("hawkes.alpha entries must be >= 0");
+            if (!std::isfinite(hawkes.alpha[i][j]) || hawkes.alpha[i][j] < 0.0 ||
+                hawkes.alpha[i][j] > 100'000.0) {
+                throw std::invalid_argument("hawkes.alpha entries must be in [0, 100000]");
             }
-            if (!std::isfinite(hawkes.beta[i][j]) || hawkes.beta[i][j] <= 0.0) {
-                throw std::invalid_argument("hawkes.beta entries must be > 0");
+            if (!std::isfinite(hawkes.beta[i][j]) || hawkes.beta[i][j] <= 0.0 ||
+                hawkes.beta[i][j] > 1'000'000.0) {
+                throw std::invalid_argument("hawkes.beta entries must be in (0, 1000000]");
             }
         }
     }
+    {
+        // Reject supercritical Hawkes branching matrices (spectral radius >= 0.999) to prevent exponential OOM.
+        std::array<double, 4> v{0.5, 0.5, 0.5, 0.5};
+        double rho = 0.0;
+        for (int iter = 0; iter < 64; ++iter) {
+            std::array<double, 4> next_v{0.0, 0.0, 0.0, 0.0};
+            for (size_t i = 0; i < 4; ++i) {
+                for (size_t j = 0; j < 4; ++j) {
+                    next_v[i] += (hawkes.alpha[i][j] / hawkes.beta[i][j]) * v[j];
+                }
+            }
+            double norm = std::sqrt(next_v[0] * next_v[0] + next_v[1] * next_v[1] +
+                                    next_v[2] * next_v[2] + next_v[3] * next_v[3]);
+            if (norm <= 1e-15) {
+                rho = 0.0;
+                break;
+            }
+            rho = norm;
+            for (size_t i = 0; i < 4; ++i) {
+                v[i] = next_v[i] / norm;
+            }
+        }
+        if (rho >= 0.999) {
+            throw std::invalid_argument("hawkes branching spectral radius must be < 0.999");
+        }
+    }
     if (!std::isfinite(hawkes.cancel_rate_per_order) || hawkes.cancel_rate_per_order < 0.0 ||
+        hawkes.cancel_rate_per_order > 10'000.0 ||
         !std::isfinite(hawkes.modify_rate_per_order) || hawkes.modify_rate_per_order < 0.0 ||
+        hawkes.modify_rate_per_order > 10'000.0 ||
+        !std::isfinite(hawkes.limit_offset_mean_ticks) || hawkes.limit_offset_mean_ticks < 0.0 ||
+        hawkes.limit_offset_mean_ticks > 10'000.0 ||
         !std::isfinite(hawkes.order_size_mean) || hawkes.order_size_mean <= 0.0 ||
-        !std::isfinite(hawkes.order_size_std) || hawkes.order_size_std < 0.0) {
+        hawkes.order_size_mean > 1'000'000.0 ||
+        !std::isfinite(hawkes.order_size_std) || hawkes.order_size_std < 0.0 ||
+        hawkes.order_size_std > 1'000'000.0) {
         throw std::invalid_argument("Invalid hawkes order rate/size parameter");
     }
     if (!std::isfinite(toxic_flow.toxic_buy_prob) || toxic_flow.toxic_buy_prob < 0.0 ||
         toxic_flow.toxic_buy_prob > 1.0 ||
-        !std::isfinite(toxic_flow.toxic_intensity_multiplier) || toxic_flow.toxic_intensity_multiplier < 0.0 ||
+        !std::isfinite(toxic_flow.toxic_intensity_multiplier) ||
+        toxic_flow.toxic_intensity_multiplier < 0.0 || toxic_flow.toxic_intensity_multiplier > 100.0 ||
         (toxic_flow.enabled &&
          (!std::isfinite(toxic_flow.mean_normal_duration_ms) || toxic_flow.mean_normal_duration_ms <= 0.0 ||
           !std::isfinite(toxic_flow.mean_toxic_duration_ms) || toxic_flow.mean_toxic_duration_ms <= 0.0))) {
